@@ -26,6 +26,14 @@
   单步 14.84 ms → 2.37 ms
 - **单实例**：重复启动不会多开，第二个进程把你已有的窗口叫到前面然后自己退出
 
+## 界面预览
+
+| 框选即译 | 译文贴原位 |
+| :---: | :---: |
+| ![框选](docs/screenshots/region.png) | ![悬浮译文](docs/screenshots/overlay.png) |
+| **面板：截图 / 原文 / 译文** | **设置：热键与翻译引擎** |
+| ![面板](docs/screenshots/panel.png) | ![设置](docs/screenshots/settings.png) |
+
 ## 性能
 
 | 指标 | 目标 | 实测 |
