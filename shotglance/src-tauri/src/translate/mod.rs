@@ -650,6 +650,16 @@ fn normalize_for_offline(text: &str) -> String {
     let mut out = String::new();
     for raw in text.lines() {
         let line = raw.trim();
+        // 离线模型只做英译中：以中文为主的行（标题、界面文字）喂进去
+        // 只会刷 <unk> 并污染上下文，直接跳过。英文行里夹少量中文保留。
+        let cjk = line
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .count();
+        let latin = line.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        if cjk > 0 && cjk * 2 > cjk + latin {
+            continue;
+        }
         if line.is_empty() {
             // 空行 = 段落分隔，保留一个换行
             if !out.is_empty() && !out.ends_with('\n') {
@@ -694,8 +704,9 @@ fn translate_chunked(
         // MyMemory 匿名配额按字符算，单次超过 500 字节会直接拒绝
         "mymemory" => 400,
         // Opus-MT 是句级模型，几百字符的段落整段喂会只翻一句；
-        // 按约两句一片切开逐段喂（见 normalize_for_offline）
-        "offline" => 160,
+        // 按约一句一片切开逐段喂（见 normalize_for_offline）。
+        // 实测两句一片仍有明显错译，一句一片更贴训练分布。
+        "offline" => 110,
         _ => 1800,
     };
 
@@ -763,16 +774,26 @@ mod tests {
     }
 
     #[test]
+    fn normalize_drops_chinese_heading_lines() {
+        // 全屏截图常混入中文标题，喂给英译中模型只会刷 <unk>
+        let src = "测试一 · 日常段落\nGood software does not ask for attention.\n这就是为什么小工具寿命更长";
+        assert_eq!(
+            normalize_for_offline(src),
+            "Good software does not ask for attention."
+        );
+    }
+
+    #[test]
     fn offline_chunking_splits_paragraph_into_sentence_pieces() {
         // 几百字符的段落按离线上限 160 切，应得到多片且每片不超限太多
         let para = "Good software does not ask for attention. It appears when you need it, \
                     finishes the job, and quietly gets out of the way. ShotGlance turns a \
                     screenshot into a translation without breaking your flow of thought. \
                     That is the whole point of a small tool done well.";
-        let pieces = chunk(&normalize_for_offline(para), 160);
-        assert!(pieces.len() >= 2, "段落应被切成多片，实际 {pieces:?}");
+        let pieces = chunk(&normalize_for_offline(para), 110);
+        assert!(pieces.len() >= 3, "段落应被切成多片，实际 {pieces:?}");
         for p in &pieces {
-            assert!(p.chars().count() <= 160, "单片超限：{p}");
+            assert!(p.chars().count() <= 110, "单片超限：{p}");
         }
     }
 }

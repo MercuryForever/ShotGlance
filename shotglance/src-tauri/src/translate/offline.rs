@@ -356,6 +356,9 @@ const ZH_PUNCT: &str = "，。！？；：、（）【】《》「」『』…�
 /// 模型还经常输出半角标点（`,` `?`），在中文语境下要转成全角。
 /// 只对含中文的译文做，纯英文输出保持原样。
 fn polish(s: &str) -> String {
+    // 解码已禁生成 unk，这里再兜底清掉残留标记，免得刷屏
+    let cleaned = s.replace("<unk>", " ");
+    let s = cleaned.as_str();
     if !s.chars().any(is_cjk) {
         return s.trim().to_string();
     }
@@ -703,10 +706,16 @@ impl Model {
             let mut best = f32::NEG_INFINITY;
             let mut best_id = EOS;
             for (i, &v) in row.iter().enumerate() {
-                // bad_words_ids = [[65000]]：pad 永远不该被生成
-                if i as u32 == PAD {
+                // pad 与 unk 永远不该被生成：源文本里混入中文/生僻符号时
+                // 模型会整段吐 <unk>，禁掉后它只能选次优的真实词。
+                if i as u32 == PAD || i as u32 == UNK {
                     continue;
                 }
+                // 轻量重复惩罚：贪心解码容易把同一分句生成两遍。
+                // 每出现一次扣 1.0 分，常用字（的/了）重复仍能胜出，
+                // 整段复读则会被压下去。
+                let seen = out.iter().filter(|&&t| t == i as u32).count();
+                let v = v - seen as f32 * 1.0;
                 if v > best {
                     best = v;
                     best_id = i as u32;
@@ -933,6 +942,12 @@ mod tests {
         // 会留下"吗 ？"——两侧都有空的全角标点
         assert_eq!(polish("关闭前保存更改吗 ?"), "关闭前保存更改吗？");
         assert_eq!(polish("连接失败 , 请重试"), "连接失败，请重试");
+    }
+
+    #[test]
+    fn polish_strips_unk_tokens() {
+        assert_eq!(polish("<unk> <unk> 你好 <unk>"), "你好");
+        assert_eq!(polish("<unk> <unk>"), "");
     }
 
     #[test]
