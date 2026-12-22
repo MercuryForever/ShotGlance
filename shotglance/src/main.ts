@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 interface MonitorInfo {
   index: number;
@@ -1224,6 +1225,21 @@ cfgMtDir?.addEventListener("click", () => {
 });
 
 /* ---------------- 悬浮卡片交互 ---------------- */
+
+// 悬浮卡片是无边框窗口，没有标题栏可拖：按住头部空白处（避开按钮）
+// 或卡片内边距即可拖动。正文区不接拖动，留给选中文本复制。
+// 后端 overlay_fit 会识别"位置已被用户挪过"，不再把卡片弹回锚点。
+function startOverlayDrag(e: MouseEvent): void {
+  if (!overlayOn || e.button !== 0) return;
+  if ((e.target as HTMLElement).closest("button")) return;
+  void getCurrentWindow().startDragging().catch(() => {
+    /* 拖动启动失败不致命，卡片仍可读可关 */
+  });
+}
+ovHeadEl?.addEventListener("mousedown", startOverlayDrag);
+ovEl?.addEventListener("mousedown", (e) => {
+  if (e.target === ovEl) startOverlayDrag(e);
+});
 
 ovBackBtn?.addEventListener("click", () => {
   void closeOverlay();

@@ -468,6 +468,17 @@ fn with_model<T>(f: impl FnOnce(&mut Model) -> Result<T, String>) -> Result<T, S
     f(guard.as_mut().expect("刚刚才装载"))
 }
 
+/// 输出长度上限随源文本长度走，配置值只作下限。
+///
+/// 固定 96 token 只够两三句中文，长段落会被硬截断在半句上；
+/// 英译中时译文 token 数约为源字符数的 3/4 量级（160 字符一片
+/// 约需 120+ token），按此估算并封顶 256，短句仍用配置下限。
+fn dynamic_max_new(cfg_max_tokens: usize, src_chars: usize) -> usize {
+    let floor = cfg_max_tokens.clamp(16, 256);
+    let needed = src_chars * 3 / 4 + 16;
+    floor.max(needed).min(256)
+}
+
 impl Engine for Offline {
     fn id(&self) -> &'static str {
         "offline"
@@ -491,7 +502,7 @@ impl Engine for Offline {
         if !installed() {
             return Err("模型未下载".into());
         }
-        let max_new = cfg.offline_max_tokens.clamp(16, 256);
+        let max_new = dynamic_max_new(cfg.offline_max_tokens, req.text.chars().count());
         with_model(|m| m.generate(&req.text, max_new, &mut Stats::default()))
     }
 }
@@ -884,6 +895,18 @@ mod tests {
         assert_eq!(polish("打开 settings 面板"), "打开 settings 面板");
         // 纯英文原样返回（只 trim）
         assert_eq!(polish("  Save changes?  "), "Save changes?");
+    }
+
+    #[test]
+    fn dynamic_max_new_scales_with_source_length() {
+        // 短句用配置下限，不无谓放大
+        assert_eq!(dynamic_max_new(96, 20), 96);
+        // 160 字符一片（离线分段上限）需要超过默认 96
+        assert_eq!(dynamic_max_new(96, 160), 136);
+        // 超长源文本封顶 256，配置下限本身也 clamp
+        assert_eq!(dynamic_max_new(96, 2000), 256);
+        assert_eq!(dynamic_max_new(8, 10), 16);
+        assert_eq!(dynamic_max_new(999, 10), 256);
     }
 
     #[test]
