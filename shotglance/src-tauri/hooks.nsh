@@ -9,8 +9,9 @@
 ; directory chosen in settings is never touched.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState == ${BST_CHECKED}
-    ${If} ${FileExists} "$APPDATA\ShotGlance\*.*"
-      RMDir /r "$APPDATA\ShotGlance"
-    ${EndIf}
+    ; No FileExists guard: the folder only contains the models subdir,
+    ; so a "*.*" wildcard check would miss it and skip the removal.
+    ; RMDir on a missing path is a no-op.
+    RMDir /r "$APPDATA\ShotGlance"
   ${EndIf}
 !macroend
