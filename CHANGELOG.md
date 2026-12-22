@@ -7,6 +7,39 @@
 
 （暂无待发布变更）
 
+## [1.2.0] - 2026-12-23
+
+### 新增
+
+- **悬浮翻译卡可拖动**：按住卡片头部或内边距即可拖到任意位置，译文返回时
+  不再弹回原文框旁；拖动范围钳制在当前显示器内，至少保留一部分可见。
+  下一次框选的新卡仍贴着新的原文框出现。
+- **离线模型目录可改**：设置页离线区新增「模型目录」输入框，填新路径保存后
+  自动把模型文件迁移过去（跨盘自动复制），留空保存迁回默认
+  `%APPDATA%\ShotGlance\models\opus-mt-en-zh`。不用再靠环境变量。
+- **云端构建工作流**：推送 `fix/**` 分支或手动触发即可在 GitHub Actions
+  （windows-latest）出 NSIS 安装包 artifact，本机没有 Rust 环境也能验证。
+
+### 修复
+
+- **离线 Opus-MT 段落翻译只翻一句/被截断**：离线引擎改为按句分段
+  （约 110 字符一片）、生成长度按源文动态估算、OCR 断行预处理
+  （拼行、修连字符断词、跳过中文为主的行）。段落现在句句翻完；
+  长难句错译是句级模型本身的上限，精读仍建议在线引擎。
+- **全屏截图离线翻译刷 `<unk>`**：解码时禁止生成 `<unk>`/PAD、加轻量
+  重复惩罚，输出再兜底剥除残留标记。
+- **卸载勾选「删除应用数据」删不掉离线模型**：模型在
+  `%APPDATA%\ShotGlance`（与 bundle identifier 目录名不同），原卸载器
+  不知道它的存在，约 113 MB 残留 C 盘。新增 NSIS 钩子在同一勾选条件下
+  一并删除，勾选文案也注明「会把本地模型存放的整个文件夹删除」；
+  自定义模型目录永不触碰。不勾选则保留模型，重装免下载。
+
+### 版本
+
+- 版本号统一为 **1.2.0**（`package.json` / `package-lock.json` 两处 /
+  `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`），安装包
+  `ShotGlance_1.2.0_x64-setup.exe`（约 **22 MiB**）
+
 ## [1.1.0] - 2026-11-20
 
 **升级须知**：`Ctrl+Shift+S` 从"打开面板"变成"直接进入框选"。想单纯打开面板请点托盘图标，
@@ -264,7 +297,8 @@ Decoder 布局算子收敛、悬浮卡圆角）与「首次使用需联网下载
 - 打包前必须复核 `README.md` 的发布检查清单与七项硬指标；指标退步**不阻止发版**，
   但必须在 CHANGELOG 里写明退步项与原因，不能当作没发生
 
-[Unreleased]: https://github.com/MercuryForever/ShotGlance/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/MercuryForever/ShotGlance/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/MercuryForever/ShotGlance/releases/tag/v1.2.0
 [1.1.0]: https://github.com/MercuryForever/ShotGlance/releases/tag/v1.1.0
 [1.0.0]: https://github.com/MercuryForever/ShotGlance/releases/tag/v1.0.0
 [0.1.0]: https://github.com/MercuryForever/ShotGlance/releases/tag/v0.1.0
