@@ -1085,7 +1085,14 @@ fn translate_cfg_get(app: AppHandle) -> mt::Cfg {
 #[tauri::command]
 fn translate_cfg_set(app: AppHandle, cfg: mt::Cfg) -> Result<(), String> {
     let old = mt::load_cfg(&app);
+    // 改模型目录：先记旧位置，保存（同步新覆盖）后把已有模型文件迁过去，
+    // 免得用户改完目录还得重新下载 113 MB。
+    let old_model_dir = mt::offline::models_dir();
     mt::save_cfg(&app, &cfg)?;
+    let new_model_dir = mt::offline::models_dir();
+    if old_model_dir != new_model_dir {
+        mt::offline::relocate_model_files(&old_model_dir, &new_model_dir)?;
+    }
 
     // 热键是"存了就得立刻生效"的配置：用户改完不会想到还要重启。
     // 注册失败时把配置也退回旧值——否则会出现"文件里写着新热键、

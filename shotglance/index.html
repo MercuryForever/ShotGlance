@@ -201,9 +201,14 @@
                 <button id="cfg-mt-dir" class="ghost">打开目录</button>
               </div>
               <div id="cfg-dl-bar" class="dlbar" hidden><div id="cfg-dl-fill"></div></div>
+              <label for="cfg-mt-model-dir">模型目录</label>
+              <input
+                id="cfg-mt-model-dir"
+                placeholder="留空使用默认目录（%APPDATA%\ShotGlance\models\opus-mt-en-zh）"
+              />
               <p class="hint-line">
-                模型在用户目录，不打进安装包。也可以自己把 encoder.onnx / decoder.onnx
-                放进去，词表随包自带。
+                模型不打进安装包。改目录保存后，已有模型文件会自动迁移过去；
+                也可以自己把 encoder.onnx / decoder.onnx 放进目录，词表随包自带。
               </p>
             </div>
           </div>

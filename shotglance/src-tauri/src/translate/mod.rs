@@ -90,6 +90,11 @@ pub struct Cfg {
     /// 离线引擎单句最大 token 数。太长会拖慢自回归解码
     pub offline_max_tokens: usize,
 
+    /// 离线模型目录。留空用默认 `%APPDATA%\ShotGlance\models\opus-mt-en-zh`；
+    /// 填了就用填的（C 盘紧张时挪到其他盘）。改目录保存时已有模型文件
+    /// 会自动迁移过去，见 lib.rs 的 translate_cfg_set。
+    pub offline_model_dir: String,
+
     /// 框选识别完成后是否自动翻译并悬浮显示译文。
     ///
     /// 默认开：悬浮回显是这个工具的主线体验，"松手即出译文"才是完整形态。
@@ -128,6 +133,7 @@ impl Default for Cfg {
             openai_key: String::new(),
             openai_model: "gpt-4o-mini".into(),
             offline_max_tokens: 96,
+            offline_model_dir: String::new(),
             auto_translate: true,
             hotkey_capture: "Ctrl+Shift+KeyA".into(),
             hotkey_region: "Ctrl+Shift+KeyS".into(),
@@ -205,17 +211,23 @@ fn cfg_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub fn load_cfg(app: &AppHandle) -> Cfg {
     // 读失败就回默认值：翻译配置坏了不该让整个应用起不来。
-    cfg_path(app)
+    let cfg: Cfg = cfg_path(app)
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // 模型目录以配置为准，读到哪份配置就把覆盖同步到 offline 模块，
+    // 免得每个调用点都得把 cfg 一路传下去。
+    offline::set_model_dir_override(&cfg.offline_model_dir);
+    cfg
 }
 
 pub fn save_cfg(app: &AppHandle, cfg: &Cfg) -> Result<(), String> {
     let p = cfg_path(app)?;
     let s = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化失败：{e}"))?;
-    std::fs::write(&p, s).map_err(|e| format!("写配置失败：{e}"))
+    std::fs::write(&p, s).map_err(|e| format!("写配置失败：{e}"))?;
+    offline::set_model_dir_override(&cfg.offline_model_dir);
+    Ok(())
 }
 
 /* ---------------- 缓存 ---------------- */

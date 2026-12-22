@@ -97,6 +97,8 @@ interface MtCfg {
   openai_key: string;
   openai_model: string;
   offline_max_tokens: number;
+  /** 离线模型目录，留空用默认 %APPDATA% 位置。 */
+  offline_model_dir: string;
   /** 框选识别完成后自动翻译并悬浮显示。关掉就回到手动点「翻译」。 */
   auto_translate: boolean;
   /** 全屏截图热键，字符串形如 "Ctrl+Shift+KeyA"，由后端 global-hotkey 解析。 */
@@ -175,6 +177,7 @@ const cfgMmEmail = $<HTMLInputElement>("#cfg-mm-email");
 const cfgMtStatus = $<HTMLElement>("#cfg-mt-status");
 const cfgMtDl = $<HTMLButtonElement>("#cfg-mt-dl");
 const cfgMtDir = $<HTMLButtonElement>("#cfg-mt-dir");
+const cfgMtModelDir = $<HTMLInputElement>("#cfg-mt-model-dir");
 const cfgDlBar = $<HTMLElement>("#cfg-dl-bar");
 const cfgDlFill = $<HTMLElement>("#cfg-dl-fill");
 const cfgTestBtn = $<HTMLButtonElement>("#cfg-test");
@@ -424,6 +427,7 @@ function applyCfg(cfg: MtCfg): void {
   if (cfgKey) cfgKey.value = cfg.openai_key;
   if (cfgModel) cfgModel.value = cfg.openai_model;
   if (cfgMmEmail) cfgMmEmail.value = cfg.mymemory_email;
+  if (cfgMtModelDir) cfgMtModelDir.value = cfg.offline_model_dir ?? "";
   if (cfgAutoTrans) cfgAutoTrans.checked = cfg.auto_translate;
   if (cfgHkCapture) {
     cfgHkCapture.value = prettyHotkey(cfg.hotkey_capture);
@@ -452,6 +456,7 @@ function readCfg(): MtCfg {
     openai_key: "",
     openai_model: "gpt-4o-mini",
     offline_max_tokens: 96,
+    offline_model_dir: "",
     auto_translate: true,
     hotkey_capture: "Ctrl+Shift+KeyA",
     hotkey_region: "Ctrl+Shift+KeyS",
@@ -468,6 +473,7 @@ function readCfg(): MtCfg {
     openai_key: cfgKey?.value.trim() ?? base.openai_key,
     openai_model: cfgModel?.value.trim() ?? base.openai_model,
     mymemory_email: cfgMmEmail?.value.trim() ?? base.mymemory_email,
+    offline_model_dir: cfgMtModelDir?.value.trim() ?? base.offline_model_dir,
     auto_translate: cfgAutoTrans?.checked ?? base.auto_translate,
     hotkey_capture: cfgHkCapture?.dataset.raw || base.hotkey_capture,
     hotkey_region: cfgHkRegion?.dataset.raw || base.hotkey_region,
@@ -484,6 +490,8 @@ async function saveCfg(silent = false): Promise<void> {
     engines = await invoke<EngineInfo[]>("translate_engines");
     renderHotkeyHint(cfg);
     showEnginePane(cfg.engine);
+    // 模型目录可能刚改过（文件已自动迁移），状态行要跟着刷新
+    void refreshMtStatus();
     if (!silent && cfgOut) cfgOut.textContent = "已保存";
   } catch (err) {
     if (cfgOut) cfgOut.textContent = `保存失败：${String(err)}`;

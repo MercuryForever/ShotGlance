@@ -44,7 +44,29 @@ pub struct Offline;
 /// 放 `%APPDATA%` 而不是安装目录：113 MB 的模型如果打进安装包，
 /// 装包会从 21 MB 涨到 135 MB，直接顶到 150 MB 的红线；而且它只对
 /// 选了离线引擎的用户有价值。放用户目录还顺带解决了免管理员权限的问题。
+/// 设置页里填的模型目录（空 = 没填）。由 load_cfg/save_cfg 同步进来。
+static MODEL_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_model_dir_override(dir: &str) {
+    let dir = dir.trim();
+    *MODEL_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = if dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir))
+    };
+}
+
 pub fn models_dir() -> PathBuf {
+    // 优先级：设置页填的目录 > 环境变量 > %APPDATA% 默认位置
+    if let Some(p) = MODEL_DIR_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+    {
+        return p;
+    }
     if let Some(p) = std::env::var_os("SHOTGLANCE_MT_DIR") {
         return PathBuf::from(p);
     }
@@ -112,6 +134,30 @@ pub fn status() -> ModelStatus {
         bytes,
         decoder: dec.to_string(),
     }
+}
+
+/// 改模型目录时把已有模型文件迁过去，免得用户改完还得重新下 113 MB。
+///
+/// 只迁目标处尚不存在的文件；跨盘 rename 会失败，退回复制后删源。
+/// 迁完卸载已加载的模型，下次翻译从新目录重新加载。
+pub fn relocate_model_files(from: &Path, to: &Path) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to).map_err(|e| format!("建模型目录失败：{e}"))?;
+    for name in ["encoder.onnx", "decoder.onnx", FAST_DECODER, "tokens.tsv"] {
+        let src = from.join(name);
+        let dst = to.join(name);
+        if !src.exists() || dst.exists() {
+            continue;
+        }
+        if std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).map_err(|e| format!("迁移 {name} 失败：{e}"))?;
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+    unload();
+    Ok(())
 }
 
 /* ---------------- 词表 ---------------- */
