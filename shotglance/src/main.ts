@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 interface MonitorInfo {
   index: number;
@@ -96,6 +97,8 @@ interface MtCfg {
   openai_key: string;
   openai_model: string;
   offline_max_tokens: number;
+  /** 离线模型目录，留空用默认 %APPDATA% 位置。 */
+  offline_model_dir: string;
   /** 框选识别完成后自动翻译并悬浮显示。关掉就回到手动点「翻译」。 */
   auto_translate: boolean;
   /** 全屏截图热键，字符串形如 "Ctrl+Shift+KeyA"，由后端 global-hotkey 解析。 */
@@ -174,6 +177,7 @@ const cfgMmEmail = $<HTMLInputElement>("#cfg-mm-email");
 const cfgMtStatus = $<HTMLElement>("#cfg-mt-status");
 const cfgMtDl = $<HTMLButtonElement>("#cfg-mt-dl");
 const cfgMtDir = $<HTMLButtonElement>("#cfg-mt-dir");
+const cfgMtModelDir = $<HTMLInputElement>("#cfg-mt-model-dir");
 const cfgDlBar = $<HTMLElement>("#cfg-dl-bar");
 const cfgDlFill = $<HTMLElement>("#cfg-dl-fill");
 const cfgTestBtn = $<HTMLButtonElement>("#cfg-test");
@@ -423,6 +427,7 @@ function applyCfg(cfg: MtCfg): void {
   if (cfgKey) cfgKey.value = cfg.openai_key;
   if (cfgModel) cfgModel.value = cfg.openai_model;
   if (cfgMmEmail) cfgMmEmail.value = cfg.mymemory_email;
+  if (cfgMtModelDir) cfgMtModelDir.value = cfg.offline_model_dir ?? "";
   if (cfgAutoTrans) cfgAutoTrans.checked = cfg.auto_translate;
   if (cfgHkCapture) {
     cfgHkCapture.value = prettyHotkey(cfg.hotkey_capture);
@@ -451,6 +456,7 @@ function readCfg(): MtCfg {
     openai_key: "",
     openai_model: "gpt-4o-mini",
     offline_max_tokens: 96,
+    offline_model_dir: "",
     auto_translate: true,
     hotkey_capture: "Ctrl+Shift+KeyA",
     hotkey_region: "Ctrl+Shift+KeyS",
@@ -467,6 +473,7 @@ function readCfg(): MtCfg {
     openai_key: cfgKey?.value.trim() ?? base.openai_key,
     openai_model: cfgModel?.value.trim() ?? base.openai_model,
     mymemory_email: cfgMmEmail?.value.trim() ?? base.mymemory_email,
+    offline_model_dir: cfgMtModelDir?.value.trim() ?? base.offline_model_dir,
     auto_translate: cfgAutoTrans?.checked ?? base.auto_translate,
     hotkey_capture: cfgHkCapture?.dataset.raw || base.hotkey_capture,
     hotkey_region: cfgHkRegion?.dataset.raw || base.hotkey_region,
@@ -483,6 +490,8 @@ async function saveCfg(silent = false): Promise<void> {
     engines = await invoke<EngineInfo[]>("translate_engines");
     renderHotkeyHint(cfg);
     showEnginePane(cfg.engine);
+    // 模型目录可能刚改过（文件已自动迁移），状态行要跟着刷新
+    void refreshMtStatus();
     if (!silent && cfgOut) cfgOut.textContent = "已保存";
   } catch (err) {
     if (cfgOut) cfgOut.textContent = `保存失败：${String(err)}`;
@@ -1224,6 +1233,21 @@ cfgMtDir?.addEventListener("click", () => {
 });
 
 /* ---------------- 悬浮卡片交互 ---------------- */
+
+// 悬浮卡片是无边框窗口，没有标题栏可拖：按住头部空白处（避开按钮）
+// 或卡片内边距即可拖动。正文区不接拖动，留给选中文本复制。
+// 后端 overlay_fit 会识别"位置已被用户挪过"，不再把卡片弹回锚点。
+function startOverlayDrag(e: MouseEvent): void {
+  if (!overlayOn || e.button !== 0) return;
+  if ((e.target as HTMLElement).closest("button")) return;
+  void getCurrentWindow().startDragging().catch(() => {
+    /* 拖动启动失败不致命，卡片仍可读可关 */
+  });
+}
+ovHeadEl?.addEventListener("mousedown", startOverlayDrag);
+ovEl?.addEventListener("mousedown", (e) => {
+  if (e.target === ovEl) startOverlayDrag(e);
+});
 
 ovBackBtn?.addEventListener("click", () => {
   void closeOverlay();

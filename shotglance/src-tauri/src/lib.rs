@@ -79,6 +79,13 @@ static OVERLAY_GEOM: Mutex<Option<PanelGeom>> = Mutex::new(None);
 /// 那时必须拿得到锚点才能重新算"放框下面还是框上面"，所以得存下来。
 static OVERLAY_ANCHOR: Mutex<Option<OverlayAnchor>> = Mutex::new(None);
 
+/// 后端上一次把悬浮卡片摆到的位置（物理像素）。
+///
+/// 用户拖动后窗口位置会偏离这个值；`overlay_fit` 据此判断"卡片已被
+/// 用户挪过"，只改高度不再按锚点重算位置，否则译文一回来卡片就
+/// 从用户拖到的地方弹回原文框旁边。
+static OVERLAY_PLACED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
 /// 屏幕上的一个矩形（物理像素，绝对坐标）。
 #[derive(Clone, Copy)]
 struct AnchorRect {
@@ -540,6 +547,10 @@ fn clear_overlay_state() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
+    OVERLAY_PLACED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
 }
 
 /// 把面板窗口变形为译文悬浮卡片：无边框、置顶、不占任务栏，贴在原文框旁边。
@@ -586,6 +597,9 @@ fn enter_overlay_mode(app: &AppHandle, anchor: OverlayAnchor, w: u32, h: u32) {
 
     let _ = win.set_size(tauri::PhysicalSize::new(w, h));
     let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    *OVERLAY_PLACED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((x, y));
 
     *OVERLAY_ANCHOR
         .lock()
@@ -604,6 +618,10 @@ fn exit_overlay_mode(app: &AppHandle) {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     OVERLAY_ANCHOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    OVERLAY_PLACED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
@@ -996,10 +1014,32 @@ fn overlay_fit(app: AppHandle, h_logical: f64) -> Result<(), String> {
         return Ok(());
     }
 
-    let (x, y) = overlay_place(anchor.rect, w, h, bounds, scale);
+    // 用户拖过卡片（当前位置偏离后端上次摆放的位置）就尊重他的位置，
+    // 只改高度并把卡片钳回显示器内；没拖过才按锚点重算放框下还是框上。
+    let placed = *OVERLAY_PLACED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cur_pos = win.outer_position().ok().map(|p| (p.x, p.y));
+    let user_moved = match (placed, cur_pos) {
+        (Some((px, py)), Some((cx, cy))) => (cx - px).abs() > 2 || (cy - py).abs() > 2,
+        _ => false,
+    };
+    let (x, y) = if user_moved {
+        let (cx, cy) = cur_pos.unwrap();
+        let gap = (8.0 * scale).round() as i32;
+        (
+            cx.clamp(bounds.0 + gap, (bounds.2 - w as i32 - gap).max(bounds.0 + gap)),
+            cy.clamp(bounds.1 + gap, (bounds.3 - h as i32 - gap).max(bounds.1 + gap)),
+        )
+    } else {
+        overlay_place(anchor.rect, w, h, bounds, scale)
+    };
     eprintln!("[shotglance] 悬浮卡片高度 {cur} -> {h}（内容 {h_logical} css px）");
     let _ = win.set_size(tauri::PhysicalSize::new(w, h));
     let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    *OVERLAY_PLACED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((x, y));
     touch();
     Ok(())
 }
@@ -1045,7 +1085,14 @@ fn translate_cfg_get(app: AppHandle) -> mt::Cfg {
 #[tauri::command]
 fn translate_cfg_set(app: AppHandle, cfg: mt::Cfg) -> Result<(), String> {
     let old = mt::load_cfg(&app);
+    // 改模型目录：先记旧位置，保存（同步新覆盖）后把已有模型文件迁过去，
+    // 免得用户改完目录还得重新下载 113 MB。
+    let old_model_dir = mt::offline::models_dir();
     mt::save_cfg(&app, &cfg)?;
+    let new_model_dir = mt::offline::models_dir();
+    if old_model_dir != new_model_dir {
+        mt::offline::relocate_model_files(&old_model_dir, &new_model_dir)?;
+    }
 
     // 热键是"存了就得立刻生效"的配置：用户改完不会想到还要重启。
     // 注册失败时把配置也退回旧值——否则会出现"文件里写着新热键、
@@ -1590,6 +1637,28 @@ pub fn run() {
             }
             if let tauri::WindowEvent::Focused(true) = event {
                 touch();
+            }
+            // 悬浮卡片拖动钳制：无边框窗口能被整个拖出屏幕且再也抓不回来，
+            // 至少保留一截头部在锚点显示器内可点可拖。
+            if let tauri::WindowEvent::Moved(pos) = event {
+                if is_overlay() {
+                    if let Some(anchor) = OVERLAY_ANCHOR
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().copied())
+                    {
+                        let app = window.app_handle();
+                        let bounds = monitor_bounds(app, anchor.monitor);
+                        let w = window.inner_size().map(|s| s.width as i32).unwrap_or(0);
+                        let keep = 64;
+                        let x = pos.x.clamp(bounds.0 - w + keep, bounds.2 - keep);
+                        let y = pos.y.clamp(bounds.1, bounds.3 - 32);
+                        if (x, y) != (pos.x, pos.y) {
+                            let _ = window
+                                .set_position(tauri::PhysicalPosition::new(x, y));
+                        }
+                    }
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

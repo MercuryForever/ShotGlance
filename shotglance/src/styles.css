@@ -596,6 +596,13 @@ body.overlay-mode #cfg {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
+  /* 头部是悬浮卡片的拖动手柄 */
+  cursor: grab;
+  user-select: none;
+}
+
+.ov-head:active {
+  cursor: grabbing;
 }
 
 .ov-tools {

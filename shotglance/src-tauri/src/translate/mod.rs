@@ -90,6 +90,11 @@ pub struct Cfg {
     /// 离线引擎单句最大 token 数。太长会拖慢自回归解码
     pub offline_max_tokens: usize,
 
+    /// 离线模型目录。留空用默认 `%APPDATA%\ShotGlance\models\opus-mt-en-zh`；
+    /// 填了就用填的（C 盘紧张时挪到其他盘）。改目录保存时已有模型文件
+    /// 会自动迁移过去，见 lib.rs 的 translate_cfg_set。
+    pub offline_model_dir: String,
+
     /// 框选识别完成后是否自动翻译并悬浮显示译文。
     ///
     /// 默认开：悬浮回显是这个工具的主线体验，"松手即出译文"才是完整形态。
@@ -128,6 +133,7 @@ impl Default for Cfg {
             openai_key: String::new(),
             openai_model: "gpt-4o-mini".into(),
             offline_max_tokens: 96,
+            offline_model_dir: String::new(),
             auto_translate: true,
             hotkey_capture: "Ctrl+Shift+KeyA".into(),
             hotkey_region: "Ctrl+Shift+KeyS".into(),
@@ -205,17 +211,23 @@ fn cfg_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub fn load_cfg(app: &AppHandle) -> Cfg {
     // 读失败就回默认值：翻译配置坏了不该让整个应用起不来。
-    cfg_path(app)
+    let cfg: Cfg = cfg_path(app)
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // 模型目录以配置为准，读到哪份配置就把覆盖同步到 offline 模块，
+    // 免得每个调用点都得把 cfg 一路传下去。
+    offline::set_model_dir_override(&cfg.offline_model_dir);
+    cfg
 }
 
 pub fn save_cfg(app: &AppHandle, cfg: &Cfg) -> Result<(), String> {
     let p = cfg_path(app)?;
     let s = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化失败：{e}"))?;
-    std::fs::write(&p, s).map_err(|e| format!("写配置失败：{e}"))
+    std::fs::write(&p, s).map_err(|e| format!("写配置失败：{e}"))?;
+    offline::set_model_dir_override(&cfg.offline_model_dir);
+    Ok(())
 }
 
 /* ---------------- 缓存 ---------------- */
@@ -630,6 +642,56 @@ fn race(
     (None, fails)
 }
 
+/// 离线 Opus-MT 是句级模型：整段喂进去会提前输出 EOS、只翻一句
+/// 或漏译中间句。OCR 的段落又是按视觉行断开的，行尾多半不是句末。
+/// 先把断行拼回完整句子（空行保留为段落分隔，连字符断词直接合上），
+/// 再按句分段逐段喂，模型才在训练分布内工作。
+fn normalize_for_offline(text: &str) -> String {
+    let mut out = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        // 离线模型只做英译中：以中文为主的行（标题、界面文字）喂进去
+        // 只会刷 <unk> 并污染上下文，直接跳过。英文行里夹少量中文保留。
+        let cjk = line
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .count();
+        let latin = line.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        if cjk > 0 && cjk * 2 > cjk + latin {
+            continue;
+        }
+        if line.is_empty() {
+            // 空行 = 段落分隔，保留一个换行
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if out.is_empty() || out.ends_with('\n') {
+            out.push_str(line);
+            continue;
+        }
+        if out.ends_with('-') {
+            // 行尾连字符多半是断词：去掉连字符直接合上
+            out.pop();
+            out.push_str(line);
+            continue;
+        }
+        let prev_ends_sentence = out
+            .chars()
+            .last()
+            .map(|c| matches!(c, '.' | '!' | '?' | ';' | ':' | '。' | '！' | '？' | '；' | '：'))
+            .unwrap_or(false);
+        if prev_ends_sentence {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out.trim().to_string()
+}
+
 /// 长文本按引擎能力分段，逐段翻译后拼回。
 fn translate_chunked(
     engine: &'static dyn Engine,
@@ -638,16 +700,29 @@ fn translate_chunked(
 ) -> Result<String, String> {
     // 各引擎的单次上限不同，取保守值。OpenAI 一次能吃很多，
     // 但拆段对成本更低、失败重试也更便宜，所以统一按 1800 字符切。
-    let limit = if engine.id() == "mymemory" {
+    let limit = match engine.id() {
         // MyMemory 匿名配额按字符算，单次超过 500 字节会直接拒绝
-        400
-    } else {
-        1800
+        "mymemory" => 400,
+        // Opus-MT 是句级模型，几百字符的段落整段喂会只翻一句；
+        // 按约一句一片切开逐段喂（见 normalize_for_offline）。
+        // 实测两句一片仍有明显错译，一句一片更贴训练分布。
+        "offline" => 110,
+        _ => 1800,
     };
 
-    let pieces = chunk(&req.text, limit);
+    let text = if engine.id() == "offline" {
+        normalize_for_offline(&req.text)
+    } else {
+        req.text.clone()
+    };
+    let pieces = chunk(&text, limit);
     if pieces.len() == 1 {
-        return engine.translate(cfg, req);
+        let sub = Request {
+            text,
+            source: req.source.clone(),
+            target: req.target.clone(),
+        };
+        return engine.translate(cfg, &sub);
     }
 
     let mut out = String::new();
@@ -666,4 +741,59 @@ fn translate_chunked(
         }
     }
     Ok(out.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_joins_ocr_wrapped_lines() {
+        // OCR 按视觉行断开、行尾不是句末时，应拼回完整句子
+        let src = "Good software does not ask\nfor attention. It appears when\nyou need it.";
+        assert_eq!(
+            normalize_for_offline(src),
+            "Good software does not ask for attention. It appears when you need it."
+        );
+    }
+
+    #[test]
+    fn normalize_fixes_hyphenated_word_break() {
+        assert_eq!(
+            normalize_for_offline("without break-\ning your flow"),
+            "without breaking your flow"
+        );
+    }
+
+    #[test]
+    fn normalize_keeps_paragraph_breaks() {
+        assert_eq!(
+            normalize_for_offline("First paragraph ends here.\n\nSecond one starts."),
+            "First paragraph ends here.\nSecond one starts."
+        );
+    }
+
+    #[test]
+    fn normalize_drops_chinese_heading_lines() {
+        // 全屏截图常混入中文标题，喂给英译中模型只会刷 <unk>
+        let src = "测试一 · 日常段落\nGood software does not ask for attention.\n这就是为什么小工具寿命更长";
+        assert_eq!(
+            normalize_for_offline(src),
+            "Good software does not ask for attention."
+        );
+    }
+
+    #[test]
+    fn offline_chunking_splits_paragraph_into_sentence_pieces() {
+        // 几百字符的段落按离线上限 160 切，应得到多片且每片不超限太多
+        let para = "Good software does not ask for attention. It appears when you need it, \
+                    finishes the job, and quietly gets out of the way. ShotGlance turns a \
+                    screenshot into a translation without breaking your flow of thought. \
+                    That is the whole point of a small tool done well.";
+        let pieces = chunk(&normalize_for_offline(para), 110);
+        assert!(pieces.len() >= 3, "段落应被切成多片，实际 {pieces:?}");
+        for p in &pieces {
+            assert!(p.chars().count() <= 110, "单片超限：{p}");
+        }
+    }
 }

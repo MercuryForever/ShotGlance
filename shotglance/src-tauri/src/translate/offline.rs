@@ -44,7 +44,29 @@ pub struct Offline;
 /// 放 `%APPDATA%` 而不是安装目录：113 MB 的模型如果打进安装包，
 /// 装包会从 21 MB 涨到 135 MB，直接顶到 150 MB 的红线；而且它只对
 /// 选了离线引擎的用户有价值。放用户目录还顺带解决了免管理员权限的问题。
+/// 设置页里填的模型目录（空 = 没填）。由 load_cfg/save_cfg 同步进来。
+static MODEL_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_model_dir_override(dir: &str) {
+    let dir = dir.trim();
+    *MODEL_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = if dir.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir))
+    };
+}
+
 pub fn models_dir() -> PathBuf {
+    // 优先级：设置页填的目录 > 环境变量 > %APPDATA% 默认位置
+    if let Some(p) = MODEL_DIR_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+    {
+        return p;
+    }
     if let Some(p) = std::env::var_os("SHOTGLANCE_MT_DIR") {
         return PathBuf::from(p);
     }
@@ -112,6 +134,30 @@ pub fn status() -> ModelStatus {
         bytes,
         decoder: dec.to_string(),
     }
+}
+
+/// 改模型目录时把已有模型文件迁过去，免得用户改完还得重新下 113 MB。
+///
+/// 只迁目标处尚不存在的文件；跨盘 rename 会失败，退回复制后删源。
+/// 迁完卸载已加载的模型，下次翻译从新目录重新加载。
+pub fn relocate_model_files(from: &Path, to: &Path) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to).map_err(|e| format!("建模型目录失败：{e}"))?;
+    for name in ["encoder.onnx", "decoder.onnx", FAST_DECODER, "tokens.tsv"] {
+        let src = from.join(name);
+        let dst = to.join(name);
+        if !src.exists() || dst.exists() {
+            continue;
+        }
+        if std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst).map_err(|e| format!("迁移 {name} 失败：{e}"))?;
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+    unload();
+    Ok(())
 }
 
 /* ---------------- 词表 ---------------- */
@@ -310,6 +356,9 @@ const ZH_PUNCT: &str = "，。！？；：、（）【】《》「」『』…�
 /// 模型还经常输出半角标点（`,` `?`），在中文语境下要转成全角。
 /// 只对含中文的译文做，纯英文输出保持原样。
 fn polish(s: &str) -> String {
+    // 解码已禁生成 unk，这里再兜底清掉残留标记，免得刷屏
+    let cleaned = s.replace("<unk>", " ");
+    let s = cleaned.as_str();
     if !s.chars().any(is_cjk) {
         return s.trim().to_string();
     }
@@ -468,6 +517,17 @@ fn with_model<T>(f: impl FnOnce(&mut Model) -> Result<T, String>) -> Result<T, S
     f(guard.as_mut().expect("刚刚才装载"))
 }
 
+/// 输出长度上限随源文本长度走，配置值只作下限。
+///
+/// 固定 96 token 只够两三句中文，长段落会被硬截断在半句上；
+/// 英译中时译文 token 数约为源字符数的 3/4 量级（160 字符一片
+/// 约需 120+ token），按此估算并封顶 256，短句仍用配置下限。
+fn dynamic_max_new(cfg_max_tokens: usize, src_chars: usize) -> usize {
+    let floor = cfg_max_tokens.clamp(16, 256);
+    let needed = src_chars * 3 / 4 + 16;
+    floor.max(needed).min(256)
+}
+
 impl Engine for Offline {
     fn id(&self) -> &'static str {
         "offline"
@@ -491,7 +551,7 @@ impl Engine for Offline {
         if !installed() {
             return Err("模型未下载".into());
         }
-        let max_new = cfg.offline_max_tokens.clamp(16, 256);
+        let max_new = dynamic_max_new(cfg.offline_max_tokens, req.text.chars().count());
         with_model(|m| m.generate(&req.text, max_new, &mut Stats::default()))
     }
 }
@@ -646,10 +706,16 @@ impl Model {
             let mut best = f32::NEG_INFINITY;
             let mut best_id = EOS;
             for (i, &v) in row.iter().enumerate() {
-                // bad_words_ids = [[65000]]：pad 永远不该被生成
-                if i as u32 == PAD {
+                // pad 与 unk 永远不该被生成：源文本里混入中文/生僻符号时
+                // 模型会整段吐 <unk>，禁掉后它只能选次优的真实词。
+                if i as u32 == PAD || i as u32 == UNK {
                     continue;
                 }
+                // 轻量重复惩罚：贪心解码容易把同一分句生成两遍。
+                // 每出现一次扣 1.0 分，常用字（的/了）重复仍能胜出，
+                // 整段复读则会被压下去。
+                let seen = out.iter().filter(|&&t| t == i as u32).count();
+                let v = v - seen as f32 * 1.0;
                 if v > best {
                     best = v;
                     best_id = i as u32;
@@ -879,11 +945,29 @@ mod tests {
     }
 
     #[test]
+    fn polish_strips_unk_tokens() {
+        assert_eq!(polish("<unk> <unk> 你好 <unk>"), "你好");
+        assert_eq!(polish("<unk> <unk>"), "");
+    }
+
+    #[test]
     fn polish_keeps_latin_spacing() {
         // 含中文但夹着英文短语时，英文之间的空格不能删
         assert_eq!(polish("打开 settings 面板"), "打开 settings 面板");
         // 纯英文原样返回（只 trim）
         assert_eq!(polish("  Save changes?  "), "Save changes?");
+    }
+
+    #[test]
+    fn dynamic_max_new_scales_with_source_length() {
+        // 短句用配置下限，不无谓放大
+        assert_eq!(dynamic_max_new(96, 20), 96);
+        // 160 字符一片（离线分段上限）需要超过默认 96
+        assert_eq!(dynamic_max_new(96, 160), 136);
+        // 超长源文本封顶 256，配置下限本身也 clamp
+        assert_eq!(dynamic_max_new(96, 2000), 256);
+        assert_eq!(dynamic_max_new(8, 10), 16);
+        assert_eq!(dynamic_max_new(999, 10), 256);
     }
 
     #[test]
